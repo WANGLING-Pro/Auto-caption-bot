@@ -7,38 +7,34 @@ caption/text according to that channel's saved settings.
 
 Scope guard: only acts on channels present in our `channels` collection.
 
-Review fixes (vs. previous version)
------------------------------------
-* The "is the new text identical to the old text?" shortcut is GONE. It
-  compared PLAIN text only, so a formatting-only template such as
-  `<blockquote>{default_caption}</blockquote>` produced identical plain text
-  and was silently skipped (the blockquote never got applied). We now always
-  attempt the edit; Telegram answers MESSAGE_NOT_MODIFIED when nothing
-  changes, which is handled below.
-* Text-vs-caption is decided by `message.text is not None`, not by
-  `message.media`. A text post with a link preview has a truthy `.media`
-  (WEB_PAGE) in Pyrogram, which sent it down the caption-editing path.
-* parse_html() used to run OUTSIDE the try block, so any formatting problem
-  escaped the handler and the post was left unedited with only a Pyrogram
-  traceback. Everything is inside one try/except now, with logging.
-* Sending goes through utils/formatting.edit_message_html(), which probes the
-  installed library and picks native HTML or explicit entities (see
-  utils/formatting.py). It also avoids relying on Message.edit_caption's
-  `caption_entities` parameter, whose existence differs between builds.
-* Length limits are checked (caption 1024, text 4096) with a clear log line
-  instead of a MEDIA_CAPTION_TOO_LONG error after the fact.
-* FloodWait is waited out and retried once.
-"""
+Burst handling (this version)
+-----------------------------
+The handler no longer edits anything itself. It only
+  1. loads the channel settings (cached, so 100 posts = 1 database read),
+  2. builds the new caption,
+  3. puts the job into utils/edit_queue.py and returns immediately.
+The queue edits the posts one after another per channel, waits out
+FloodWait and retries -- so no post is skipped when you send 90-100 posts
+at once, and Pyrogram's update workers are never blocked by slow edits.
 
-import asyncio
+Earlier fixes kept
+------------------
+* No "plain text identical -> skip" shortcut (formatting-only templates such
+  as <blockquote>{default_caption}</blockquote> must still be applied;
+  Telegram's MESSAGE_NOT_MODIFIED is handled by the queue).
+* Text vs caption decided by `message.text is not None`.
+* Sending goes through utils/formatting.edit_message_html().
+* Length limits (caption 1024, text 4096) are checked before queueing.
+* New: a result with no visible text at all is skipped (an empty text edit
+  would fail with MESSAGE_EMPTY).
+"""
 
 from pyrogram import Client, filters
 from pyrogram.types import Message
-from pyrogram.errors import FloodWait, MessageNotModified
 
-from database.channels import get_channel, increment_edited_count
+from database.channels import get_channel_cached
 from utils.caption_builder import build_caption
-from utils.formatting import edit_message_html
+from utils.edit_queue import EditJob, edit_queue
 from utils.html_entities import parse_html
 from utils.logger import LOGGER
 
@@ -60,7 +56,7 @@ TEXT_LIMIT = 4096
 @Client.on_message(filters.channel & EDITABLE_MEDIA_FILTER)
 async def auto_caption_handler(client: Client, message: Message):
     try:
-        await _process(client, message)
+        await _enqueue(client, message)
     except Exception as e:
         LOGGER.exception(
             f"[auto_caption] unexpected failure for message {getattr(message, 'id', '?')} "
@@ -68,9 +64,9 @@ async def auto_caption_handler(client: Client, message: Message):
         )
 
 
-async def _process(client: Client, message: Message):
+async def _enqueue(client: Client, message: Message):
     chat_id = message.chat.id
-    channel = await get_channel(chat_id)
+    channel = await get_channel_cached(chat_id)
     if not channel:
         LOGGER.debug(f"[auto_caption] {chat_id}: channel not registered, ignoring")
         return
@@ -85,6 +81,10 @@ async def _process(client: Client, message: Message):
 
     is_text = message.text is not None
     plain, _ = parse_html(new_html)
+    if not plain.strip():
+        LOGGER.debug(f"[auto_caption] {chat_id}/{message.id}: result has no visible text, skipped")
+        return
+
     limit = TEXT_LIMIT if is_text else CAPTION_LIMIT
     if len(plain) > limit:
         LOGGER.warning(
@@ -93,21 +93,7 @@ async def _process(client: Client, message: Message):
         )
         return
 
-    LOGGER.info(
-        f"[auto_caption] {chat_id}/{message.id}: editing "
-        f"{'text' if is_text else 'caption'} ({len(plain)} chars)"
+    edit_queue.submit(
+        client,
+        EditJob(chat_id=chat_id, message_id=message.id, html=new_html, is_caption=not is_text),
     )
-
-    for attempt in (1, 2):
-        try:
-            await edit_message_html(client, chat_id, message.id, new_html, is_caption=not is_text)
-            await increment_edited_count(chat_id)
-            return
-        except MessageNotModified:
-            LOGGER.debug(f"[auto_caption] {chat_id}/{message.id}: already up to date")
-            return
-        except FloodWait as e:
-            if attempt == 2:
-                raise
-            LOGGER.warning(f"[auto_caption] FloodWait {e.value}s, retrying once")
-            await asyncio.sleep(e.value)
