@@ -12,3 +12,6 @@ tgcrypto==1.2.5
 motor==3.5.1
 python-dotenv==1.0.1
 pymongo==4.8.0
+# Faster event loop (optional: main.py falls back to asyncio if it is missing;
+# set USE_UVLOOP=0 to turn it off).
+uvloop; sys_platform != "win32"
